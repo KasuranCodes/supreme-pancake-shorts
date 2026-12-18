@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Story Studio - four-stage story-to-video workflow in a Qt (PySide6) desktop UI.
-Stages: story generation (GGUF LLM), local neural text-to-speech (Pocket TTS),
-image generation (Diffusers / Stable Diffusion), and FFmpeg MP4 assembly.
+Stages: story generation (GGUF LLM), local neural text-to-speech (Pocket TTS) with
+timed subtitles, image generation (Diffusers / Stable Diffusion), and FFmpeg MP4
+assembly (subtitles can be burned in, embedded, or saved as .srt/.vtt for YouTube).
 
 Optional workflow dependencies:
     pip install pocket-tts
@@ -24,11 +25,17 @@ Image model    : pick one of
                                   fill in the VAE / CLIP-L / T5-XXL extras.
 
 Settings (paths, presets, etc.) are remembered between runs.
+
+OUTPUT: everything is written to an "Output" folder next to this script, in one
+folder per story named after its title (<storyenv>/Output/<story_title>/). Set STORY_STUDIO_OUTPUT to use another location.
 """
 
 import asyncio
+from dataclasses import dataclass
+import difflib
 import gc
 import inspect
+import math
 import os
 from pathlib import Path
 import random
@@ -36,7 +43,9 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
+import wave
 
 from PySide6.QtCore import QSettings, Qt, QThread, Signal
 from PySide6.QtGui import QImage, QPixmap
@@ -53,6 +62,10 @@ except ImportError:  # Qt Multimedia is optional; audio can still be opened exte
 
 LLM_REPO = "Qwen/Qwen3-8B-GGUF"
 LLM_FILE = "Qwen3-8B-Q4_K_M.gguf"
+
+# Everything the app produces lives in "Output" beside this script (the storyenv root).
+APP_DIR = Path(__file__).resolve().parent
+OUTPUT_ROOT = Path(os.environ.get("STORY_STUDIO_OUTPUT") or (APP_DIR / "Output"))
 
 CUSTOM = "Custom"
 # name -> (hf model id, steps, guidance, size)
@@ -91,6 +104,342 @@ def free_gpu_memory():
             torch.cuda.empty_cache()
     except Exception:  # noqa: BLE001
         pass
+
+
+# --------------------------------------------------------------------------- #
+# Subtitles: sentence/word timing -> YouTube-style cues -> SRT / VTT / ASS
+# --------------------------------------------------------------------------- #
+@dataclass
+class Cue:
+    start: float
+    end: float
+    text: str  # lines separated by "\n"
+
+
+_SENT_RE = re.compile(r""".+?(?:[.!?…]+["'”’)\]]*(?=\s|$)|$)""", re.S)
+_ABBREV_RE = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|St|Sr|Jr|vs|etc|No)|\b[A-Z])\.$")
+_SENT_END_RE = re.compile(r"[.!?…][\"'”’)\]]*$")
+_CLAUSE_END_RE = re.compile(r"[,;:—–][\"'”’)\]]*$")
+
+
+def split_sentences(text):
+    """Split narration text into [(sentence, ends_paragraph), ...].
+
+    Every line break counts as a paragraph break. Tiny fragments and common
+    abbreviations ("Mr.", "Dr.") are merged with the following sentence so the
+    TTS engine is never handed a one-word utterance.
+    """
+    out = []
+    for para in (p.strip() for p in re.split(r"\n+", text)):
+        if not para:
+            continue
+        pieces = [m.strip() for m in _SENT_RE.findall(para) if m.strip()]
+        merged, carry = [], ""
+        for piece in pieces:
+            piece = f"{carry} {piece}".strip() if carry else piece
+            carry = ""
+            if _ABBREV_RE.search(piece) or len(piece) < 20:
+                carry = piece
+            else:
+                merged.append(piece)
+        if carry:
+            if merged:
+                merged[-1] = f"{merged[-1]} {carry}"
+            else:
+                merged.append(carry)
+        for i, piece in enumerate(merged):
+            out.append((piece, i == len(merged) - 1))
+    return out
+
+
+def _token_weight(tok):
+    """Relative time a token takes to say, including the pause after it."""
+    w = len(tok) + 1.0
+    if tok.endswith(("...", "…")):
+        w += 6
+    elif _SENT_END_RE.search(tok):
+        w += 5
+    elif _CLAUSE_END_RE.search(tok):
+        w += 2.5
+    return w
+
+
+def distribute(tokens, t0, t1):
+    """Spread tokens over [t0, t1] by length -> [(token, start, end), ...]."""
+    if not tokens:
+        return []
+    weights = [_token_weight(t) for t in tokens]
+    total = sum(weights)
+    span = max(0.0, t1 - t0)
+    out, t = [], t0
+    for tok, w in zip(tokens, weights):
+        d = span * w / total
+        out.append((tok, t, t + d))
+        t += d
+    return out
+
+
+def align_tokens(tokens, bwords):
+    """Map engine word boundaries onto the original (punctuated) words.
+
+    tokens: original whitespace-split words.  bwords: [(text, start, end)] from
+    the TTS engine, whose text may drop punctuation or expand numbers.
+    Returns [(start, end)] for every original token.
+    """
+    if not tokens:
+        return []
+    if not bwords:
+        return [(0.0, 0.0)] * len(tokens)
+    norm = lambda s: re.sub(r"\W+", "", s.lower())  # noqa: E731
+    a = [norm(t) for t in tokens]
+    b = [norm(w[0]) for w in bwords]
+    times = [None] * len(tokens)
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    for i, j, n in matcher.get_matching_blocks():
+        for k in range(n):
+            times[i + k] = (bwords[j + k][1], bwords[j + k][2])
+    first, last = bwords[0][1], bwords[-1][2]
+    i, n = 0, len(tokens)
+    while i < n:
+        if times[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < n and times[j] is None:
+            j += 1
+        t0 = times[i - 1][1] if i > 0 else first
+        t1 = times[j][0] if j < n else last
+        for k, (_, s, e) in enumerate(distribute(tokens[i:j], t0, max(t0, t1))):
+            times[i + k] = (s, e)
+        i = j
+    return times
+
+
+def wrap_lines(text, max_chars, max_lines):
+    """Break text into at most max_lines balanced lines of <= max_chars."""
+    text = " ".join(text.split())
+    if len(text) <= max_chars or max_lines <= 1:
+        return text
+    n = min(max_lines, math.ceil(len(text) / max_chars))
+    longest = max(len(w) for w in text.split())
+    width = max(math.ceil(len(text) / n), longest)
+    while width <= max(max_chars, longest):
+        lines = textwrap.wrap(text, width=width, break_long_words=False,
+                              break_on_hyphens=False)
+        if len(lines) <= n:
+            return "\n".join(lines)
+        width += 1
+    return "\n".join(textwrap.wrap(text, width=max_chars, break_long_words=False,
+                                   break_on_hyphens=False))
+
+
+def build_cues(words, max_chars=42, max_lines=2, max_dur=6.0, min_dur=1.0,
+               max_gap=0.45, cps=20.0):
+    """Group timed words into subtitle cues following common YouTube/Netflix rules.
+
+    * at most max_lines lines of max_chars characters
+    * a cue never lasts longer than max_dur, and is held >= min_dur when there is room
+    * cues break at sentence ends, pauses of max_gap seconds or more (paragraph
+      breaks) and, when long enough, clause ends
+    * reading speed is kept near cps characters/second by holding cues on screen
+      until just before the next cue starts
+    * cues never overlap
+    """
+    limit = max_chars * max_lines
+
+    def length(ws):
+        return len(" ".join(w[0] for w in ws))
+
+    groups, cur = [], []
+    for w in words:
+        if not w[0].strip():
+            continue
+        if cur and (length(cur + [w]) > limit
+                    or (w[2] - cur[0][1]) > max_dur
+                    or (w[1] - cur[-1][2]) > max_gap):
+            groups.append(cur)
+            cur = []
+        cur.append(w)
+        size = length(cur)
+        if _SENT_END_RE.search(w[0]) and size >= 24:
+            groups.append(cur)
+            cur = []
+        elif _CLAUSE_END_RE.search(w[0]) and size >= limit * 0.65:
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+
+    merged = []  # glue tiny orphan groups onto the previous cue when they fit
+    for g in groups:
+        if (merged and length(g) < 12 and length(merged[-1] + g) <= limit
+                and (g[0][1] - merged[-1][-1][2]) <= max_gap
+                and (g[-1][2] - merged[-1][0][1]) <= max_dur):
+            merged[-1] = merged[-1] + g
+        else:
+            merged.append(g)
+
+    cues = []
+    for i, g in enumerate(merged):
+        start, spoken_end = g[0][1], g[-1][2]
+        text = " ".join(w[0] for w in g)
+        end = max(spoken_end, start + max(min_dur, len(text) / cps))
+        if i + 1 < len(merged):
+            end = min(end, merged[i + 1][0][1] - 0.02)
+        end = max(end, spoken_end, start + 0.1)
+        cues.append(Cue(start, end, wrap_lines(text, max_chars, max_lines)))
+    # final overlap guard (a cue may start right as the previous one is held)
+    for prev, nxt in zip(cues, cues[1:]):
+        if prev.end > nxt.start:
+            prev.end = max(prev.start + 0.05, nxt.start - 0.01)
+    return cues
+
+
+def _ts(t, sep=","):
+    ms = int(round(max(0.0, t) * 1000))
+    h, ms = divmod(ms, 3_600_000)
+    m, ms = divmod(ms, 60_000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+
+
+def cues_to_srt(cues):
+    blocks = [f"{i}\n{_ts(c.start)} --> {_ts(c.end)}\n{c.text}"
+              for i, c in enumerate(cues, start=1)]
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def cues_to_vtt(cues):
+    blocks = [f"{_ts(c.start, '.')} --> {_ts(c.end, '.')}\n{c.text}" for c in cues]
+    return "WEBVTT\n\n" + "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+_TIME_RE = re.compile(
+    r"(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})[,.](\d{1,3})")
+
+
+def _secs(h, m, s, ms):
+    return int(h or 0) * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000.0
+
+
+def parse_subtitles(text):
+    """Parse SRT or WebVTT text into a time-sorted list of Cue (bad blocks skipped)."""
+    text = text.replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n")
+    cues = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        lines = block.split("\n")
+        for i, line in enumerate(lines):
+            m = _TIME_RE.search(line)
+            if not m:
+                continue
+            g = m.groups()
+            start, end = _secs(*g[0:4]), _secs(*g[4:8])
+            body = "\n".join(x.strip() for x in lines[i + 1:] if x.strip())
+            body = re.sub(r"<[^>]+>", "", body)
+            if body and end > start:
+                cues.append(Cue(start, end, body))
+            break
+    cues.sort(key=lambda c: c.start)
+    return cues
+
+
+def reflow_cues(cues, max_chars, max_lines=2):
+    """Re-wrap cues for a narrower screen, splitting long cues in time proportion."""
+    limit = max_chars * max_lines
+    out = []
+    for c in cues:
+        words = c.text.replace("\n", " ").split()
+        if not words:
+            continue
+        full = " ".join(words)
+        if len(full) <= limit:
+            out.append(Cue(c.start, c.end, wrap_lines(full, max_chars, max_lines)))
+            continue
+        pieces, cur = [], []
+        for w in words:
+            if cur and len(" ".join(cur + [w])) > limit:
+                pieces.append(cur)
+                cur = []
+            cur.append(w)
+            if re.search(r"[.!?…,;:][\"'”’)\]]*$", w) and len(" ".join(cur)) >= limit * 0.5:
+                pieces.append(cur)
+                cur = []
+        if cur:
+            pieces.append(cur)
+        total = sum(len(" ".join(p)) for p in pieces)
+        t, span = c.start, c.end - c.start
+        for p in pieces:
+            txt = " ".join(p)
+            d = span * len(txt) / total
+            out.append(Cue(t, t + d, wrap_lines(txt, max_chars, max_lines)))
+            t += d
+    return out
+
+
+def _ass_time(t):
+    cs = int(round(max(0.0, t) * 100))
+    h, cs = divmod(cs, 360_000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def cues_to_ass(cues, width, height, portrait, font="DejaVu Sans",
+                size_pct=100, position="Safe area"):
+    """Render cues as an ASS file sized for a width x height video."""
+    fs = max(16, round(height * (0.038 if portrait else 0.05) * size_pct / 100))
+    outline = max(2, round(fs * 0.08))
+    shadow = max(1, round(fs * 0.03))
+    margin_x = round(width * 0.07)
+    if position.startswith("Middle"):
+        align, margin_v = 5, 0
+    elif position.startswith("Safe"):
+        # keep clear of the app UI (caption/buttons) that covers the lower part
+        align, margin_v = 2, round(height * (0.22 if portrait else 0.08))
+    else:
+        align, margin_v = 2, round(height * 0.06)
+    usable = width - 2 * margin_x
+    max_chars = max(10, min(42, int(usable / (0.6 * fs))))
+    font = (font or "DejaVu Sans").replace(",", " ").strip()
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {width}\nPlayResY: {height}\n"
+        "WrapStyle: 0\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,{font},{fs},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,"
+        f"-1,0,0,0,100,100,0,0,1,{outline},{shadow},{align},{margin_x},{margin_x},{margin_v},1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    events = []
+    for c in reflow_cues(cues, max_chars, 2):
+        text = (c.text.replace("\\", "/").replace("{", "(").replace("}", ")")
+                .replace("\n", "\\N"))
+        events.append(f"Dialogue: 0,{_ass_time(c.start)},{_ass_time(c.end)},Default,,0,0,0,,{text}")
+    return head + "\n".join(events) + "\n"
+
+
+def audio_duration(path, ffmpeg=None):
+    """Length of an audio file in seconds (None if it can't be determined)."""
+    try:
+        with wave.open(path, "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    except Exception:  # noqa: BLE001  (float WAV, mp3, ... -> ask FFmpeg)
+        pass
+    exe = ffmpeg or shutil.which("ffmpeg")
+    if exe:
+        try:
+            r = subprocess.run([exe, "-hide_banner", "-i", path],
+                               capture_output=True, text=True, check=False)
+            m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", r.stderr)
+            if m:
+                return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+        except Exception:  # noqa: BLE001
+            pass
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -369,23 +718,58 @@ class ImageWorker(QThread):
 
 
 class SpeechWorker(QThread):
-    """Generate narration locally with Pocket TTS, or online with Edge TTS."""
+    """Generate narration locally with Pocket TTS, or online with Edge TTS.
+
+    With want_timing=True the worker also returns a timeline for subtitles:
+    * Pocket TTS is synthesised sentence by sentence, so each sentence's start/end
+      comes straight from the audio that is written to disk (exact sync).
+    * Edge TTS streams word boundaries together with the audio.
+    """
     status = Signal(str)
-    done = Signal(str)
+    progress = Signal(int, int)
+    done = Signal(str, object)   # audio path, timeline dict (or None)
     failed = Signal(str)
 
-    def __init__(self, text, engine, voice, rate, output_path):
+    PAUSE_SENTENCE = 0.20        # seconds of silence after a sentence
+    PAUSE_PARAGRAPH = 0.60       # ... after a paragraph (also splits subtitle cues)
+
+    def __init__(self, text, engine, voice, rate, output_path, want_timing=True):
         super().__init__()
         self.text, self.engine, self.voice, self.rate = text, engine, voice, rate
-        self.output_path = output_path
+        self.output_path, self.want_timing = output_path, want_timing
+
+    def _pocket_timed(self, np, wavfile, model, voice_state):
+        sr = model.sample_rate
+        sentences = split_sentences(self.text)
+        if not sentences:
+            raise ValueError("The story has no text to narrate.")
+        chunks, items, cursor = [], [], 0
+        for i, (sentence, ends_paragraph) in enumerate(sentences, start=1):
+            self.progress.emit(i - 1, len(sentences))
+            self.status.emit(f"Narrating sentence {i} of {len(sentences)} with Pocket TTS...")
+            audio = model.generate_audio(voice_state, sentence)
+            samples = audio.detach().cpu().numpy().astype("float32").reshape(-1)
+            start = cursor / sr
+            chunks.append(samples)
+            cursor += len(samples)
+            items.append((sentence, start, cursor / sr))
+            pause = self.PAUSE_PARAGRAPH if ends_paragraph else self.PAUSE_SENTENCE
+            silence = np.zeros(int(sr * pause), dtype="float32")
+            chunks.append(silence)
+            cursor += len(silence)
+        self.progress.emit(len(sentences), len(sentences))
+        full = np.concatenate(chunks)
+        wavfile.write(self.output_path, sr, full)
+        return {"kind": "sentences", "items": items, "text": self.text,
+                "duration": len(full) / sr}
 
     def run(self):
         try:
-            rate_value = int(self.rate.replace('%', '').replace('+', '')) / 100.0
-            speed = max(0.5, min(1.5, 1.0 + rate_value))
+            timeline = None
             if self.engine.startswith('Pocket'):
                 try:
-                    import scipy.io.wavfile
+                    import numpy as np
+                    import scipy.io.wavfile as wavfile
                     from pocket_tts import TTSModel
                 except ImportError as exc:
                     raise ImportError(
@@ -396,30 +780,63 @@ class SpeechWorker(QThread):
                 self.status.emit(f"Loading Pocket TTS model and voice ({voice})...")
                 model = TTSModel.load_model()
                 voice_state = model.get_state_for_audio_prompt(voice)
-                self.status.emit(f"Generating narration locally with Pocket TTS ({voice})...")
-                audio = model.generate_audio(voice_state, self.text)
-                audio_array = audio.detach().cpu().numpy()
-                scipy.io.wavfile.write(self.output_path, model.sample_rate, audio_array)
+                if self.want_timing:
+                    timeline = self._pocket_timed(np, wavfile, model, voice_state)
+                else:
+                    self.status.emit(f"Generating narration locally with Pocket TTS ({voice})...")
+                    audio = model.generate_audio(voice_state, self.text)
+                    wavfile.write(self.output_path, model.sample_rate,
+                                  audio.detach().cpu().numpy())
             else:
                 try:
                     import edge_tts
                 except ImportError as exc:
                     raise ImportError("Optional Edge TTS is not installed. Run: pip install edge-tts") from exc
                 self.status.emit(f"Creating online Microsoft narration with {self.voice}...")
+
                 async def render():
-                    communicator = edge_tts.Communicate(self.text, self.voice, rate=self.rate)
-                    await communicator.save(self.output_path)
-                asyncio.run(render())
+                    try:
+                        talk = edge_tts.Communicate(self.text, self.voice, rate=self.rate,
+                                                    boundary="WordBoundary")
+                    except TypeError:  # older edge-tts: word boundaries are the default
+                        talk = edge_tts.Communicate(self.text, self.voice, rate=self.rate)
+                    words, sentences = [], []
+                    with open(self.output_path, "wb") as out:
+                        async for chunk in talk.stream():
+                            kind = chunk.get("type")
+                            if kind == "audio":
+                                out.write(chunk["data"])
+                            elif kind in ("WordBoundary", "SentenceBoundary"):
+                                start = chunk["offset"] / 1e7      # 100 ns ticks -> s
+                                end = start + chunk["duration"] / 1e7
+                                (words if kind == "WordBoundary" else sentences).append(
+                                    (chunk["text"], start, end))
+                    return words, sentences
+
+                words, sentences = asyncio.run(render())
+                if self.want_timing and words:
+                    timeline = {"kind": "words", "items": words, "text": self.text}
+                elif self.want_timing and sentences:
+                    timeline = {"kind": "sentences", "items": sentences, "text": self.text}
 
             if not os.path.isfile(self.output_path) or os.path.getsize(self.output_path) == 0:
                 raise RuntimeError("The speech engine did not create an audio file.")
-            self.done.emit(self.output_path)
+            self.done.emit(self.output_path, timeline)
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
 class VideoWorker(QThread):
-    """Assemble still-image narration videos using a local FFmpeg executable."""
+    """Assemble still-image narration videos using a local FFmpeg executable.
+
+    A job may carry subtitle data:
+      ass      - ASS file name (relative to cwd) burned into the picture
+      soft_srt - SRT path embedded as a selectable mov_text track
+      duration - audio length in seconds (required with soft_srt)
+      cwd      - working directory for FFmpeg (so the ASS name needs no escaping)
+    Subtitles are timed against the narration audio, which is also the video
+    timeline, so they stay in sync without any extra offset.
+    """
     status = Signal(str)
     progress = Signal(int, int)
     done = Signal(list)
@@ -435,25 +852,55 @@ class VideoWorker(QThread):
             for index, job in enumerate(self.jobs, start=1):
                 self.status.emit(f"Rendering {job['label']} ({index}/{len(self.jobs)})...")
                 width, height = job["width"], job["height"]
-                vf = (
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
-                    "setsar=1,format=yuv420p"
-                )
+                filters = [
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease",
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+                    "setsar=1",
+                ]
+                if job.get("ass"):
+                    filters.append(f"ass={job['ass']}")
+                filters.append("format=yuv420p")
+                soft = job.get("soft_srt")
+
+                # A still picture needs very few source frames; only burned-in subtitles
+                # need a higher rate (so cue changes land on time). Fewer frames through
+                # the filter graph means far less work and memory.
+                in_rate = "15" if job.get("ass") else "2"
                 cmd = [
                     self.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-loop", "1", "-framerate", "30", "-i", job["image"],
+                    "-threads", "2", "-filter_threads", "1",
+                    "-loop", "1", "-framerate", in_rate, "-i", job["image"],
                     "-i", self.audio_path,
-                    "-map", "0:v:0", "-map", "1:a:0",
-                    "-vf", vf,
-                    "-c:v", "libx264", "-tune", "stillimage", "-preset", "medium",
-                    "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k", "-shortest",
-                    "-movflags", "+faststart", job["output"],
                 ]
-                result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if soft:
+                    cmd += ["-i", soft]
+                cmd += ["-map", "0:v:0", "-map", "1:a:0"]
+                if soft:
+                    cmd += ["-map", "2:0"]
+                cmd += ["-vf", ",".join(filters), "-c:v", "libx264"]
+                if not job.get("ass"):          # stillimage tuning suits a static frame only
+                    cmd += ["-tune", "stillimage"]
+                # Small lookahead / few reference frames / no B-frames keeps x264's frame
+                # buffers small; quality at CRF 20 is essentially unchanged for stills.
+                cmd += ["-preset", "medium", "-crf", "20", "-r", "30",
+                        "-x264-params", "rc-lookahead=10:ref=2:bframes=0:sync-lookahead=0",
+                        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
+                if soft:
+                    # -shortest would stop at the (shorter) subtitle stream, so cap by time
+                    cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
+                            "-t", f"{job['duration']:.3f}"]
+                else:
+                    cmd += ["-shortest"]
+                cmd += ["-movflags", "+faststart", job["output"]]
+
+                result = subprocess.run(cmd, capture_output=True, text=True, check=False,
+                                        cwd=job.get("cwd"))
                 if result.returncode != 0:
                     detail = (result.stderr or result.stdout or "Unknown FFmpeg error").strip()
+                    if "No such filter" in detail and "ass" in detail:
+                        detail += ("\n\nThis FFmpeg build has no subtitle (libass) support. "
+                                   "Install a full build (e.g. the Ubuntu 'ffmpeg' package) "
+                                   "or untick the burn-in options.")
                     raise RuntimeError(f"{job['label']} export failed:\n{detail[-3000:]}")
                 if not os.path.isfile(job["output"]) or os.path.getsize(job["output"]) == 0:
                     raise RuntimeError(f"FFmpeg did not create {job['output']}.")
@@ -545,13 +992,11 @@ class MainWindow(QMainWindow):
         self.pending_image_jobs = []
         self.generated_images = {}   # orientation -> saved image path
         self.audio_path = None
+        self.speech_timeline = None  # timing from the narration step (drives subtitles)
+        self._sub_summary = ""
         self.media_player = None
         self.audio_output = None
         self.stage_completed = [False, False, False, False]
-        self.workspace_dir = os.path.join(
-            os.path.expanduser("~"), "StoryStudio", "Projects",
-            time.strftime("%Y%m%d_%H%M%S"))
-        os.makedirs(self.workspace_dir, exist_ok=True)
 
         self._build_ui()
         self.setStyleSheet("""
@@ -717,7 +1162,7 @@ class MainWindow(QMainWindow):
         self.tts_status = QLabel("Complete step 1 to enable narration.")
         self.tts_status.setWordWrap(True)
         layout.addWidget(self.tts_status)
-        layout.addStretch(1)
+        layout.addWidget(self._build_subtitle_group(), 1)
         nav = QHBoxLayout(); nav.addStretch(1)
         self.next_tts_btn = QPushButton("Next: Image generation →")
         self.next_tts_btn.setObjectName("primaryAction")
@@ -740,6 +1185,107 @@ class MainWindow(QMainWindow):
         if current in voices:
             self.tts_voice.setCurrentText(current)
         self.tts_voice.blockSignals(False)
+
+    def _build_subtitle_group(self):
+        """Step 2: subtitle options + an editable SRT preview."""
+        box = QGroupBox("Subtitles — timed to the narration")
+        lay = QVBoxLayout(box)
+        self.sub_enable = QCheckBox("Create subtitles when narration is generated (recommended)")
+        self.sub_enable.setChecked(True)
+        self.sub_enable.setToolTip(
+            "Pocket TTS is narrated sentence by sentence, so every subtitle is timed from the real "
+            "audio. Edge TTS supplies word timings while streaming. Loaded audio is estimated.")
+        lay.addWidget(self.sub_enable)
+
+        opts = QHBoxLayout()
+        self.sub_chars = QSpinBox(); self.sub_chars.setRange(20, 60); self.sub_chars.setValue(42)
+        self.sub_chars.setToolTip("Maximum characters per line (YouTube / broadcast convention: 42).")
+        self.sub_lines = QSpinBox(); self.sub_lines.setRange(1, 3); self.sub_lines.setValue(2)
+        self.sub_lines.setToolTip("Maximum lines per subtitle (2 is the usual limit).")
+        self.sub_max_dur = QDoubleSpinBox(); self.sub_max_dur.setRange(2.0, 10.0)
+        self.sub_max_dur.setSingleStep(0.5); self.sub_max_dur.setValue(6.0)
+        self.sub_max_dur.setSuffix(" s")
+        self.sub_max_dur.setToolTip("Longest time a single subtitle stays on screen.")
+        self.sub_min_dur = QDoubleSpinBox(); self.sub_min_dur.setRange(0.3, 3.0)
+        self.sub_min_dur.setSingleStep(0.1); self.sub_min_dur.setValue(1.0)
+        self.sub_min_dur.setSuffix(" s")
+        self.sub_min_dur.setToolTip("Shortest time a subtitle is held (when the next one allows).")
+        self.sub_offset = QDoubleSpinBox(); self.sub_offset.setRange(-5.0, 5.0)
+        self.sub_offset.setDecimals(2); self.sub_offset.setSingleStep(0.05)
+        self.sub_offset.setSuffix(" s")
+        self.sub_offset.setToolTip(
+            "Shift every subtitle later (+) or earlier (−) when saving, exporting or burning in. "
+            "Handy for fine-tuning estimated timing.")
+        for label, widget in (("Chars/line", self.sub_chars), ("Lines", self.sub_lines),
+                              ("Max length", self.sub_max_dur), ("Min length", self.sub_min_dur),
+                              ("Sync offset", self.sub_offset)):
+            opts.addWidget(QLabel(label + ":"))
+            opts.addWidget(widget)
+        opts.addStretch(1)
+        lay.addLayout(opts)
+
+        row = QHBoxLayout()
+        self.sub_regen_btn = QPushButton("Rebuild with these settings")
+        self.sub_regen_btn.setToolTip("Re-cut the subtitles from the stored speech timing "
+                                      "(replaces any manual edits below).")
+        self.sub_load_btn = QPushButton("Load subtitles…")
+        self.sub_save_btn = QPushButton("Save subtitles…")
+        self.sub_regen_btn.clicked.connect(self._regenerate_subtitles)
+        self.sub_load_btn.clicked.connect(self._load_subtitles)
+        self.sub_save_btn.clicked.connect(self._save_subtitles)
+        for b in (self.sub_regen_btn, self.sub_load_btn, self.sub_save_btn):
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.sub_status = QLabel("No subtitles yet. They are created together with the narration.")
+        self.sub_status.setWordWrap(True)
+        lay.addWidget(self.sub_status)
+        self.sub_edit = QTextEdit()
+        self.sub_edit.setStyleSheet("font-family: monospace; font-size: 12px;")
+        self.sub_edit.setPlaceholderText("Subtitles appear here in SRT format — you can edit text and "
+                                         "timings directly; edits are used for export and burn-in.")
+        self.sub_edit.setMinimumHeight(130)
+        self.sub_edit.textChanged.connect(
+            lambda: self.sub_save_btn.setEnabled(bool(self.sub_edit.toPlainText().strip())))
+        lay.addWidget(self.sub_edit, 1)
+        return box
+
+    def _build_video_subtitle_group(self):
+        """Step 4: how the subtitles go into the exported video(s)."""
+        box = QGroupBox("Subtitles in the video")
+        form = QFormLayout(box)
+        self.video_burn_short = QCheckBox(
+            "Burn into short-form 9:16 (Instagram Reels, TikTok, YouTube Shorts)")
+        self.video_burn_short.setChecked(True)
+        self.video_burn_long = QCheckBox("Burn into long-form 16:9 (YouTube)")
+        self.video_soft_subs = QCheckBox(
+            "Also embed a selectable subtitle track in the MP4 (media players only)")
+        self.video_sidecar = QCheckBox(
+            "Save .srt and .vtt files next to the video(s) — upload the .srt to YouTube as captions")
+        self.video_sidecar.setChecked(True)
+        self.sub_font = QLineEdit("DejaVu Sans")
+        self.sub_font.setToolTip("Any font installed on this computer.")
+        self.sub_size = QSpinBox(); self.sub_size.setRange(50, 200); self.sub_size.setValue(100)
+        self.sub_size.setSuffix(" %")
+        self.sub_position = QComboBox()
+        self.sub_position.addItems(["Safe area (above app buttons)", "Bottom", "Middle"])
+        self.sub_position.setToolTip(
+            "Safe area keeps burned-in text clear of the caption and buttons that "
+            "Reels, TikTok and Shorts draw over the bottom of vertical videos.")
+        form.addRow("Burn-in:", self.video_burn_short)
+        form.addRow("", self.video_burn_long)
+        form.addRow("Extras:", self.video_soft_subs)
+        form.addRow("", self.video_sidecar)
+        form.addRow("Font:", self.sub_font)
+        form.addRow("Text size:", self.sub_size)
+        form.addRow("Position:", self.sub_position)
+        note = QLabel("Subtitles come from the box in step 2, including your edits and the sync "
+                      "offset. They are timed against the narration, which is the video's timeline, "
+                      "so no extra syncing is needed.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        return box
 
     def _build_image_tab(self):
         layout = QVBoxLayout(self.image_tab)
@@ -777,6 +1323,10 @@ class MainWindow(QMainWindow):
         self.video_landscape_check.setChecked(True)
         form.addRow("Formats:", self.video_vertical_check)
         form.addRow("", self.video_landscape_check)
+        self.video_free_mem_check = QCheckBox(
+            "Free the language model and image model before rendering (saves RAM)")
+        self.video_free_mem_check.setChecked(True)
+        form.addRow("Memory:", self.video_free_mem_check)
 
         ffmpeg_row = QHBoxLayout()
         self.ffmpeg_path = QLineEdit(shutil.which("ffmpeg") or "ffmpeg")
@@ -788,13 +1338,16 @@ class MainWindow(QMainWindow):
         form.addRow("FFmpeg:", ffmpeg_row)
 
         output_row = QHBoxLayout()
-        self.video_output_dir = QLineEdit(self.workspace_dir)
+        self.video_output_dir = QLineEdit()
+        self.video_output_dir.setPlaceholderText(
+            "Default: the story's own folder inside Output (leave empty)")
         output_browse = QPushButton("Browse…")
         output_browse.clicked.connect(self._browse_video_output)
         output_row.addWidget(self.video_output_dir, 1)
         output_row.addWidget(output_browse)
         form.addRow("Output folder:", output_row)
         layout.addWidget(box)
+        layout.addWidget(self._build_video_subtitle_group())
 
         row = QHBoxLayout()
         self.video_btn = QPushButton("Create upload-ready video(s)")
@@ -984,12 +1537,16 @@ class MainWindow(QMainWindow):
         vae_lay, self.vae_file = file_row("VAE file", self)
         clip_lay, self.clip_file = file_row("CLIP-L file", self)
         t5_lay, self.t5_file = file_row("T5-XXL file", self)
-        self.low_vram = QCheckBox("Enable CPU offload (low VRAM)")
         advanced_form.addRow("VAE", vae_lay)
         advanced_form.addRow("CLIP-L", clip_lay)
         advanced_form.addRow("T5-XXL", t5_lay)
-        advanced_form.addRow("Memory", self.low_vram)
         settings_form.addRow(advanced)
+        # Kept outside the (collapsed, checkable) advanced group so it is always clickable.
+        self.low_vram = QCheckBox("Low VRAM mode (CPU offload — slower, uses less GPU memory)")
+        self.low_vram.setChecked(False)
+        self.low_vram.setToolTip("Diffusers backend only. Tick this if image generation runs out "
+                                 "of GPU memory; leave it off for the fastest generation.")
+        settings_form.addRow("Memory", self.low_vram)
         columns.addWidget(settings_box, 1)
 
         prompt_box = QGroupBox("Image prompts")
@@ -1072,6 +1629,14 @@ class MainWindow(QMainWindow):
             "ffmpeg_path": self.ffmpeg_path,
             "video_vertical_check": self.video_vertical_check,
             "video_landscape_check": self.video_landscape_check,
+            "video_free_mem_check": self.video_free_mem_check,
+            "sub_enable": self.sub_enable, "sub_chars": self.sub_chars,
+            "sub_lines": self.sub_lines, "sub_max_dur": self.sub_max_dur,
+            "sub_min_dur": self.sub_min_dur, "sub_offset": self.sub_offset,
+            "video_burn_short": self.video_burn_short, "video_burn_long": self.video_burn_long,
+            "video_soft_subs": self.video_soft_subs, "video_sidecar": self.video_sidecar,
+            "sub_font": self.sub_font, "sub_size": self.sub_size,
+            "sub_position": self.sub_position,
         }
 
     def _load_settings(self):
@@ -1111,6 +1676,29 @@ class MainWindow(QMainWindow):
                 s.setValue(key, w.isChecked())
 
     # ------------------------------------------------------------- helpers --
+    def _story_dir_path(self):
+        """Output/<story name>, without creating it."""
+        return OUTPUT_ROOT / self._story_base_name()
+
+    @property
+    def workspace_dir(self):
+        """Folder for the current story: Output/<story name>.
+
+        Reused if it already exists, created otherwise, so every file for one story
+        (narration, subtitles, images, videos) ends up together instead of in one
+        date-stamped folder per session.
+        """
+        path = self._story_dir_path()
+        path.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    def _dialog_dir(self, filename=""):
+        """Start file dialogs in the story's folder when it exists (never creates it)."""
+        folder = self._story_dir_path()
+        if folder.is_dir():
+            return str(folder / filename) if filename else str(folder)
+        return filename
+
     def _story_base_name(self):
         title = self.story_view.toPlainText().strip().splitlines()[0] if self.story_view.toPlainText().strip() else "Untitled Story"
         title = re.sub(r"^\s*[#>*_`]+\s*", "", title).strip().strip('"\'')
@@ -1156,6 +1744,12 @@ class MainWindow(QMainWindow):
         self.video_btn.setEnabled(not busy and self.stage_completed[2]
                                   and bool(self.audio_path))
         self.stop_btn.setEnabled(busy and self.story_worker is not None)
+        if hasattr(self, "sub_edit"):
+            can_time = self.speech_timeline is not None or bool(
+                self.audio_path and self.story_view.toPlainText().strip())
+            self.sub_regen_btn.setEnabled(not busy and can_time)
+            self.sub_load_btn.setEnabled(not busy)
+            self.sub_save_btn.setEnabled(not busy and bool(self.sub_edit.toPlainText().strip()))
 
     def _refresh_stage_access(self):
         self.tabs.setTabEnabled(1, self.stage_completed[0])
@@ -1174,7 +1768,25 @@ class MainWindow(QMainWindow):
                 self.tts_status.setText("Complete step 1 to enable narration.")
         if hasattr(self, "video_status") and not self.stage_completed[2]:
             self.video_status.setText("Complete steps 1–3 to enable video export.")
+        self._sync_video_format_checks()
         self._set_busy(False)
+
+    def _sync_video_format_checks(self):
+        """Enable each video-format box exactly when its image exists on disk.
+
+        The boxes used to be enabled only by the image generator, so images that
+        arrived any other way (loaded from disk, an interrupted run, ...) left
+        them greyed out and unclickable.
+        """
+        if not hasattr(self, "video_vertical_check"):
+            return
+        for orientation, box in (("portrait", self.video_vertical_check),
+                                 ("landscape", self.video_landscape_check)):
+            path = self.generated_images.get(orientation)
+            available = bool(path) and os.path.isfile(path)
+            box.setEnabled(available)
+            if not available:
+                box.setChecked(False)
 
     def _reset_downstream_stages(self):
         self.stage_completed = [False, False, False, False]
@@ -1182,6 +1794,10 @@ class MainWindow(QMainWindow):
         self.generated_images = {}
         self.current_pil = None
         self.pending_image_jobs = []
+        self.speech_timeline = None
+        if hasattr(self, "sub_edit"):
+            self.sub_edit.clear()
+            self.sub_status.setText("No subtitles yet. They are created together with the narration.")
         self.save_audio_btn.setEnabled(False)
         self.play_audio_btn.setEnabled(False)
         if self.media_player is not None:
@@ -1247,7 +1863,7 @@ class MainWindow(QMainWindow):
             self._error(f"Could not load story: {exc}")
 
     def _load_audio(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load narration audio", "", "Audio (*.wav *.mp3 *.m4a *.aac *.ogg *.flac);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load narration audio", self._dialog_dir(), "Audio (*.wav *.mp3 *.m4a *.aac *.ogg *.flac);;All files (*)")
         if not path:
             return
         self.audio_path = path
@@ -1257,11 +1873,20 @@ class MainWindow(QMainWindow):
         self.play_audio_btn.setEnabled(QMediaPlayer is not None)
         self.stop_audio_btn.setEnabled(False)
         self.tts_status.setText(f"Loaded audio: {path}")
+        self.speech_timeline = None
+        made_subs = False
+        if self.sub_enable.isChecked() and self.story_view.toPlainText().strip():
+            made_subs = self._estimate_subtitles()
         self._refresh_stage_access()
-        self.tabs.setCurrentIndex(2)
+        if made_subs:
+            self.statusBar().showMessage(
+                "Subtitle timing was estimated from the audio length — review it here, "
+                "then continue.")
+        else:
+            self.tabs.setCurrentIndex(2)
 
     def _load_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load illustration", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load illustration", self._dialog_dir(), "Images (*.png *.jpg *.jpeg *.webp *.bmp);;All files (*)")
         if not path:
             return
         try:
@@ -1272,6 +1897,8 @@ class MainWindow(QMainWindow):
             if os.path.abspath(path) != os.path.abspath(target):
                 shutil.copy2(path, target)
             self.generated_images[orientation] = target
+            (self.video_vertical_check if orientation == "portrait"
+             else self.video_landscape_check).setChecked(True)
             self.current_pil = img
             self.image_label.set_original(QPixmap(path))
             self.image_label.setText("")
@@ -1495,7 +2122,7 @@ class MainWindow(QMainWindow):
             "model_id": self.model_id.text().strip(),
             "file": self.model_file.text().strip(),
             "backend": self.backend.currentText(),
-            "low_vram": True,
+            "low_vram": self.low_vram.isChecked(),
             "vae": self.vae_file.text().strip(),
             "clip_l": self.clip_file.text().strip(),
             "t5xxl": self.t5_file.text().strip(),
@@ -1600,6 +2227,10 @@ class MainWindow(QMainWindow):
         self.stage_completed[2] = False
         self.stage_completed[3] = False
         self.audio_path = None
+        self.speech_timeline = None
+        self.sub_edit.clear()
+        self.sub_status.setText("Subtitles will be created with the narration."
+                                if self.sub_enable.isChecked() else "Subtitles are switched off.")
         self._refresh_stage_access()
         self.save_audio_btn.setEnabled(False)
         self.play_audio_btn.setEnabled(False)
@@ -1608,14 +2239,27 @@ class MainWindow(QMainWindow):
         self.tts_progress.setRange(0, 0)
         rate = self.tts_rate.currentText()
         self.speech_worker = self._track(SpeechWorker(
-            story, self.tts_engine.currentText(), self.tts_voice.currentText(), rate, output_path))
+            story, self.tts_engine.currentText(), self.tts_voice.currentText(), rate, output_path,
+            want_timing=self.sub_enable.isChecked()))
         self.speech_worker.status.connect(self.statusBar().showMessage)
+        self.speech_worker.progress.connect(self._on_tts_progress)
         self.speech_worker.done.connect(self._on_speech_done)
         self.speech_worker.failed.connect(self._error)
         self.speech_worker.start()
 
-    def _on_speech_done(self, path):
+    def _on_tts_progress(self, done, total):
+        self.tts_progress.setRange(0, total)
+        self.tts_progress.setValue(done)
+
+    def _on_speech_done(self, path, timeline=None):
         self.audio_path = path
+        self.speech_timeline = timeline
+        if self.sub_enable.isChecked():
+            # exact timing from the engine when available, otherwise an estimate
+            if timeline:
+                self._rebuild_subtitles()
+            else:
+                self._estimate_subtitles()
         self.tts_progress.setVisible(False)
         self.save_audio_btn.setEnabled(True)
         self.play_audio_btn.setEnabled(QMediaPlayer is not None)
@@ -1681,7 +2325,7 @@ class MainWindow(QMainWindow):
                 self._error(f"Could not load story prompt: {exc}")
 
     def _save_prompt(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save image prompt", self._story_base_name() + "_prompt.txt", "Text (*.txt);;All files (*)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save image prompt", self._dialog_dir(self._story_base_name() + "_prompt.txt"), "Text (*.txt);;All files (*)")
         if path:
             try:
                 with open(path, "w", encoding="utf-8") as f:
@@ -1691,7 +2335,7 @@ class MainWindow(QMainWindow):
                 self._error(f"Could not save prompt: {exc}")
 
     def _load_prompt(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load image prompt", "", "Text (*.txt *.md);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Load image prompt", self._dialog_dir(), "Text (*.txt *.md);;All files (*)")
         if path:
             try:
                 self.img_prompt.setPlainText(Path(path).read_text(encoding="utf-8"))
@@ -1704,7 +2348,7 @@ class MainWindow(QMainWindow):
         audio_ext = os.path.splitext(self.audio_path)[1].lower()
         audio_filter = "WAV audio (*.wav)" if audio_ext == ".wav" else "MP3 audio (*.mp3)"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save narration", self._story_base_name() + audio_ext, audio_filter)
+            self, "Save narration", self._dialog_dir(self._story_base_name() + audio_ext), audio_filter)
         if path:
             try:
                 shutil.copy2(self.audio_path, path)
@@ -1743,6 +2387,7 @@ class MainWindow(QMainWindow):
                 return
             jobs.append({
                 "label": "Short-form vertical (Instagram / TikTok / YouTube Shorts)",
+                "orientation": "portrait",
                 "image": image,
                 "output": os.path.join(output_dir, self._story_base_name() + "_short_form_9x16.mp4"),
                 "width": 1080, "height": 1920,
@@ -1756,6 +2401,7 @@ class MainWindow(QMainWindow):
                 return
             jobs.append({
                 "label": "Long-form landscape (YouTube)",
+                "orientation": "landscape",
                 "image": image,
                 "output": os.path.join(output_dir, self._story_base_name() + "_long_form_16x9.mp4"),
                 "width": 1920, "height": 1080,
@@ -1771,6 +2417,21 @@ class MainWindow(QMainWindow):
                 self, "FFmpeg not found",
                 "Install FFmpeg and add it to PATH, or browse to the ffmpeg executable.")
             return
+
+        try:
+            self._sub_summary = self._prepare_video_subtitles(jobs, output_dir, resolved)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Subtitles", str(exc))
+            return
+
+        # The story LLM and image pipeline are no longer needed once the narration and
+        # pictures exist; release their RAM/VRAM so FFmpeg has the memory to itself.
+        if self.video_free_mem_check.isChecked():
+            if self.llm is not None:
+                self._unload_llm()
+            if self.pipe_holder:
+                self._unload_image_model()
+            free_gpu_memory()
 
         self._set_busy(True)
         self.video_progress.setVisible(True)
@@ -1789,7 +2450,9 @@ class MainWindow(QMainWindow):
 
     def _on_videos_done(self, paths):
         self.video_progress.setVisible(False)
-        self.video_status.setText("Video export complete:\n" + "\n".join(paths))
+        self.video_status.setText(
+            "Video export complete:\n" + "\n".join(paths)
+            + (("\n\n" + self._sub_summary) if self._sub_summary else ""))
         self.stage_completed[3] = True
         self._set_busy(False)
         self.statusBar().showMessage("Upload-ready MP4 export(s) created.")
@@ -1799,9 +2462,195 @@ class MainWindow(QMainWindow):
         free_gpu_memory()
         self.statusBar().showMessage("Image model unloaded.")
 
+    # ------------------------------------------------------------ subtitles --
+    def _ffmpeg_exe(self):
+        exe = self.ffmpeg_path.text().strip() or "ffmpeg"
+        return exe if os.path.isfile(exe) else shutil.which(exe)
+
+    def _subtitle_params(self):
+        return dict(max_chars=self.sub_chars.value(), max_lines=self.sub_lines.value(),
+                    max_dur=self.sub_max_dur.value(), min_dur=self.sub_min_dur.value())
+
+    def _timeline_words(self):
+        """Turn the stored speech timeline into [(word, start, end), ...]."""
+        tl = self.speech_timeline
+        if not tl:
+            return []
+        if tl["kind"] == "sentences":
+            words = []
+            for text, start, end in tl["items"]:
+                words += distribute(text.split(), start, end)
+            return words
+        tokens = tl["text"].split()
+        times = align_tokens(tokens, tl["items"])
+        return [(tok, s, e) for tok, (s, e) in zip(tokens, times)]
+
+    def _rebuild_subtitles(self):
+        words = self._timeline_words()
+        if not words:
+            self.sub_status.setText("No timing data available — load an .srt/.vtt file instead.")
+            return False
+        cues = build_cues(words, **self._subtitle_params())
+        self.sub_edit.setPlainText(cues_to_srt(cues))
+        if self.speech_timeline.get("estimated"):
+            how = ("ESTIMATED from the audio length — check it against the audio, then edit the "
+                   "times or use Sync offset")
+        else:
+            how = "timed from the narration audio"
+        self.sub_status.setText(
+            f"{len(cues)} subtitle cues, {how}. Edit the text or times below if needed.")
+        self._write_workspace_subtitles()
+        return True
+
+    def _estimate_subtitles(self):
+        """Spread the story over the audio length (used for loaded audio)."""
+        story = self.story_view.toPlainText().strip()
+        duration = audio_duration(self.audio_path, self._ffmpeg_exe()) if self.audio_path else None
+        if not story or not duration:
+            self.sub_status.setText(
+                "Could not estimate subtitle timing (needs the story text and a readable audio "
+                "file). Load an .srt/.vtt file instead.")
+            return False
+        paragraphs = [p.strip() for p in re.split(r"\n+", story) if p.strip()]
+        pause = 12.0  # weight of the silence after a paragraph
+        weights = [sum(_token_weight(t) for t in p.split()) + pause for p in paragraphs]
+        usable, total = max(0.5, duration - 0.5), sum(weights)
+        items, t = [], 0.25
+        for paragraph, w in zip(paragraphs, weights):
+            span = usable * w / total
+            items.append((paragraph, t, t + span * (w - pause) / w))
+            t += span
+        self.speech_timeline = {"kind": "sentences", "items": items, "text": story,
+                                "estimated": True}
+        return self._rebuild_subtitles()
+
+    def _regenerate_subtitles(self):
+        if self.speech_timeline is None:
+            self._estimate_subtitles()
+        else:
+            self._rebuild_subtitles()
+        self._set_busy(False)
+
+    def _current_cues(self):
+        """Cues from the editable SRT box, with the sync offset applied."""
+        cues = parse_subtitles(self.sub_edit.toPlainText())
+        offset = self.sub_offset.value()
+        if not offset:
+            return cues
+        shifted = []
+        for c in cues:
+            if c.end + offset > 0.05:
+                shifted.append(Cue(max(0.0, c.start + offset), c.end + offset, c.text))
+        return shifted
+
+    def _write_workspace_subtitles(self):
+        cues = self._current_cues()
+        if not cues:
+            return
+        base = self._story_base_name()
+        try:
+            Path(self.workspace_dir, base + ".srt").write_text(cues_to_srt(cues), encoding="utf-8")
+            Path(self.workspace_dir, base + ".vtt").write_text(cues_to_vtt(cues), encoding="utf-8")
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not write subtitle files: {exc}")
+
+    def _load_subtitles(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load subtitles", self._dialog_dir(), "Subtitles (*.srt *.vtt);;All files (*)")
+        if not path:
+            return
+        try:
+            text = Path(path).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            self._error(f"Could not read subtitles: {exc}")
+            return
+        cues = parse_subtitles(text)
+        if not cues:
+            QMessageBox.warning(self, "No subtitles found",
+                                "That file has no readable SRT or WebVTT cues.")
+            return
+        self.sub_edit.setPlainText(cues_to_srt(cues))
+        self.sub_status.setText(
+            f"Loaded {len(cues)} cues from {os.path.basename(path)} — its timing is used as supplied.")
+        self._write_workspace_subtitles()
+        self._set_busy(False)
+
+    def _save_subtitles(self):
+        cues = self._current_cues()
+        if not cues:
+            QMessageBox.information(self, "No subtitles", "There are no subtitles to save yet.")
+            return
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Save subtitles", self._dialog_dir(self._story_base_name() + ".srt"),
+            "SubRip (*.srt);;WebVTT (*.vtt)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".vtt" if "vtt" in chosen.lower() else ".srt"
+        data = cues_to_vtt(cues) if path.lower().endswith(".vtt") else cues_to_srt(cues)
+        try:
+            Path(path).write_text(data, encoding="utf-8")
+            self.sub_status.setText(f"Subtitles saved: {path}")
+        except OSError as exc:
+            self._error(f"Could not save subtitles: {exc}")
+
+    def _prepare_video_subtitles(self, jobs, output_dir, ffmpeg):
+        """Create ASS / SRT files for the export jobs. Returns a summary string."""
+        burn = {"portrait": self.video_burn_short.isChecked(),
+                "landscape": self.video_burn_long.isChecked()}
+        wants_burn = any(burn[j["orientation"]] for j in jobs)
+        wants_soft = self.video_soft_subs.isChecked()
+        wants_sidecar = self.video_sidecar.isChecked()
+        if not (wants_burn or wants_soft or wants_sidecar):
+            return ""
+        cues = self._current_cues()
+        if not cues:
+            if wants_burn or wants_soft:
+                raise ValueError(
+                    "No subtitles are available. Generate narration with subtitles enabled, load an "
+                    ".srt/.vtt file, or untick the subtitle options in this step.")
+            return ""
+
+        lines = []
+        duration = None
+        if wants_soft:
+            duration = audio_duration(self.audio_path, ffmpeg)
+            if duration is None:
+                raise ValueError("Could not read the narration length, so a subtitle track cannot "
+                                 "be embedded. Untick the embed option.")
+        workspace = Path(self.workspace_dir)
+        workspace.mkdir(parents=True, exist_ok=True)
+        for job in jobs:
+            portrait = job["orientation"] == "portrait"
+            if burn[job["orientation"]]:
+                name = f"subs_{job['orientation']}.ass"
+                (workspace / name).write_text(cues_to_ass(
+                    cues, job["width"], job["height"], portrait,
+                    font=self.sub_font.text().strip() or "DejaVu Sans",
+                    size_pct=self.sub_size.value(), position=self.sub_position.currentText()),
+                    encoding="utf-8")
+                job["ass"], job["cwd"] = name, str(workspace)
+            if wants_soft:
+                soft = workspace / "subs_soft.srt"
+                soft.write_text(cues_to_srt(cues), encoding="utf-8")
+                job["soft_srt"], job["duration"] = str(soft), duration
+        if wants_burn:
+            lines.append(f"Subtitles burned into: " + ", ".join(
+                "short-form" if j["orientation"] == "portrait" else "long-form"
+                for j in jobs if burn[j["orientation"]]))
+        if wants_soft:
+            lines.append("Selectable subtitle track embedded in the MP4.")
+        if wants_sidecar:
+            base = self._story_base_name()
+            srt_path, vtt_path = Path(output_dir, base + ".srt"), Path(output_dir, base + ".vtt")
+            srt_path.write_text(cues_to_srt(cues), encoding="utf-8")
+            vtt_path.write_text(cues_to_vtt(cues), encoding="utf-8")
+            lines.append(f"Caption files for YouTube upload: {srt_path} (and .vtt)")
+        return "\n".join(lines)
+
     # ---------------------------------------------------------------- save --
     def _save_story(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save story", self._story_base_name() + ".txt",
+        path, _ = QFileDialog.getSaveFileName(self, "Save story", self._dialog_dir(self._story_base_name() + ".txt"),
                                               "Text (*.txt);;Markdown (*.md)")
         if path:
             with open(path, "w", encoding="utf-8") as f:
@@ -1810,7 +2659,7 @@ class MainWindow(QMainWindow):
     def _save_image(self):
         if self.current_pil is None:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save image", self._story_base_name() + ".png",
+        path, _ = QFileDialog.getSaveFileName(self, "Save image", self._dialog_dir(self._story_base_name() + ".png"),
                                               "PNG (*.png);;JPEG (*.jpg)")
         if path:
             self.current_pil.save(path)
@@ -1821,6 +2670,10 @@ class MainWindow(QMainWindow):
             self.story_worker.stop()
         for t in list(self.threads):
             t.wait(3000)
+        try:
+            os.rmdir(self._story_dir_path())   # tidy: only removes the story folder if empty
+        except OSError:
+            pass
         super().closeEvent(e)
 
 
